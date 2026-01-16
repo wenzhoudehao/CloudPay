@@ -1,0 +1,49 @@
+-- 删除刚才的策略，用更安全的方法
+DROP POLICY IF EXISTS "用户可以查看自己的profile" ON profiles;
+DROP POLICY IF EXISTS "管理员可以查看所有profile" ON profiles;
+DROP POLICY IF EXISTS "用户可以更新自己的profile" ON profiles;
+DROP POLICY IF EXISTS "管理员可以更新所有profile" ON profiles;
+DROP POLICY IF EXISTS "系统可以插入profile" ON profiles;
+
+-- 创建 security definer 函数来检查角色（避免 RLS 循环）
+CREATE OR REPLACE FUNCTION public.current_user_role()
+RETURNS TEXT
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+AS $$
+  SELECT role FROM public.profiles WHERE id = auth.uid();
+$$;
+
+-- 重新创建 RLS 策略（使用 security definer 函数）
+-- 策略 1：用户可以查看自己的 profile
+CREATE POLICY "profiles_select_own"
+ON profiles FOR SELECT
+TO authenticated
+USING (id = auth.uid());
+
+-- 策略 2：管理员可以查看所有 profile
+CREATE POLICY "profiles_select_admin"
+ON profiles FOR SELECT
+TO authenticated
+USING (current_user_role() = 'admin');
+
+-- 策略 3：用户可以更新自己的 profile
+CREATE POLICY "profiles_update_own"
+ON profiles FOR UPDATE
+TO authenticated
+USING (id = auth.uid())
+WITH CHECK (id = auth.uid());
+
+-- 策略 4：管理员可以更新所有 profile
+CREATE POLICY "profiles_update_admin"
+ON profiles FOR UPDATE
+TO authenticated
+USING (current_user_role() = 'admin')
+WITH CHECK (current_user_role() = 'admin');
+
+-- 策略 5：用户可以插入自己的 profile
+CREATE POLICY "profiles_insert_own"
+ON profiles FOR INSERT
+TO authenticated
+WITH CHECK (id = auth.uid());

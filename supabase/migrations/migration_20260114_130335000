@@ -1,0 +1,30 @@
+-- 在 profiles 表添加 email 字段，方便用户名登录查询
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS email TEXT UNIQUE;
+
+-- 从现有用户同步邮箱
+UPDATE profiles 
+SET email = auth.users.email
+FROM auth.users 
+WHERE profiles.id = auth.users.id AND profiles.email IS NULL;
+
+-- 修改触发器，在创建用户时同步邮箱
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO public.profiles (id, name, openid, email)
+  VALUES (
+    NEW.id,
+    COALESCE(NEW.raw_user_meta_data->>'name', '新用户'),
+    NEW.raw_user_meta_data->>'openid',
+    NEW.email
+  );
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- 创建索引加速查询
+CREATE INDEX IF NOT EXISTS idx_profiles_email ON profiles(email);
+
+-- 添加用户名字段（可选，用于更友好的登录体验）
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS username TEXT UNIQUE;
+CREATE INDEX IF NOT EXISTS idx_profiles_username ON profiles(username);

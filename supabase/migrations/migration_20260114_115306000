@@ -1,0 +1,45 @@
+-- 创建存储桶用于付款附件和回执
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'payment-attachments',
+  'payment-attachments',
+  true,
+  52428800, -- 50MB
+  ARRAY['image/jpeg', 'image/png', 'image/jpg', 'application/pdf']
+) ON CONFLICT (id) DO NOTHING;
+
+-- 存储桶 RLS 策略：所有已激活用户可以上传文件
+CREATE POLICY "已激活用户可以上传附件"
+ON storage.objects FOR INSERT
+TO authenticated
+WITH CHECK (
+  bucket_id = 'payment-attachments' AND
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE id = auth.uid() AND status = 1
+  )
+);
+
+-- 存储桶 RLS 策略：所有已激活用户可以查看文件
+CREATE POLICY "已激活用户可以查看附件"
+ON storage.objects FOR SELECT
+TO authenticated
+USING (
+  bucket_id = 'payment-attachments' AND
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE id = auth.uid() AND status = 1
+  )
+);
+
+-- 存储桶 RLS 策略：管理员可以删除文件
+CREATE POLICY "管理员可以删除附件"
+ON storage.objects FOR DELETE
+TO authenticated
+USING (
+  bucket_id = 'payment-attachments' AND
+  EXISTS (
+    SELECT 1 FROM profiles
+    WHERE id = auth.uid() AND role = 'admin'
+  )
+);

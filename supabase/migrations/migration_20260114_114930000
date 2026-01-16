@@ -1,0 +1,193 @@
+-- 用户扩展表 (users)
+CREATE TABLE profiles (
+  id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  openid TEXT UNIQUE,
+  name TEXT NOT NULL,
+  department TEXT,
+  status INTEGER DEFAULT 0 CHECK (status IN (0, 1, 2)), -- 0:待审, 1:激活, 2:禁用
+  role TEXT DEFAULT 'applicant' CHECK (role IN ('applicant', 'admin')),
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 供应商表 (suppliers)
+CREATE TABLE suppliers (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  bank_name TEXT,
+  bank_account TEXT,
+  is_system_preset BOOLEAN DEFAULT FALSE, -- 是否为系统预设供应商
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 订单表 (orders) - 从 Airtable 同步
+CREATE TABLE orders (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  order_id TEXT UNIQUE NOT NULL, -- Airtable 生产单号
+  customer_name TEXT NOT NULL,
+  synced_at TIMESTAMPTZ DEFAULT NOW(),
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 付款申请表 (payment_requests)
+CREATE TABLE payment_requests (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  applicant_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+  category TEXT NOT NULL CHECK (category IN ('material', 'processing', 'shipping', 'administrative', 'other')),
+  order_id TEXT REFERENCES orders(order_id), -- 关联生产单
+  customer_name TEXT, -- 冗余字段，方便查询
+  supplier_id UUID REFERENCES suppliers(id),
+  supplier_name TEXT NOT NULL, -- 冗余字段，防止供应商删除后丢失信息
+  po_number TEXT, -- ERP采购单号
+  amount DECIMAL(15, 2),
+  ocr_amount DECIMAL(15, 2), -- AI识别金额
+  bank_data JSONB, -- AI识别的银行信息 {account, bank_name}
+  attachment_urls TEXT[], -- 凭证附件URL数组
+  receipt_url TEXT, -- 水单截图URL
+  remarks TEXT,
+  status TEXT DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'rejected')),
+  rejected_reason TEXT,
+  processed_by UUID REFERENCES profiles(id), -- 处理财务
+  processed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 启用 RLS
+ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE suppliers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE payment_requests ENABLE ROW LEVEL SECURITY;
+
+-- RLS 策略：profiles
+CREATE POLICY "用户可以查看自己的信息" ON profiles
+  FOR SELECT USING (auth.uid() = id);
+
+CREATE POLICY "管理员可以查看所有用户" ON profiles
+  FOR SELECT USING (
+    EXISTS (
+      SELECT 1 FROM profiles 
+      WHERE id = auth.uid() AND role = 'admin'
+    )
+  );
+
+CREATE POLICY "用户可以更新自己的信息" ON profiles
+  FOR UPDATE USING (auth.uid() = id);
+
+CREATE POLICY "管理员可以更新所有用户" ON profiles
+  FOR UPDATE USING (
+    EXISTS (
+      SELECT 1 FROM profiles 
+      WHERE id = auth.uid() AND role = 'admin'
+    )
+  );
+
+-- RLS 策略：suppliers
+CREATE POLICY "所有已激活用户可以查看供应商" ON suppliers
+  FOR SELECT USING (
+    EXISTS (
+      SELECT 1 FROM profiles 
+      WHERE id = auth.uid() AND status = 1
+    )
+  );
+
+CREATE POLICY "管理员可以管理供应商" ON suppliers
+  FOR ALL USING (
+    EXISTS (
+      SELECT 1 FROM profiles 
+      WHERE id = auth.uid() AND role = 'admin'
+    )
+  );
+
+-- RLS 策略：orders
+CREATE POLICY "所有已激活用户可以查看订单" ON orders
+  FOR SELECT USING (
+    EXISTS (
+      SELECT 1 FROM profiles 
+      WHERE id = auth.uid() AND status = 1
+    )
+  );
+
+CREATE POLICY "管理员可以管理订单" ON orders
+  FOR ALL USING (
+    EXISTS (
+      SELECT 1 FROM profiles 
+      WHERE id = auth.uid() AND role = 'admin'
+    )
+  );
+
+-- RLS 策略：payment_requests
+CREATE POLICY "用户可以查看自己的申请" ON payment_requests
+  FOR SELECT USING (applicant_id = auth.uid());
+
+CREATE POLICY "管理员可以查看所有申请" ON payment_requests
+  FOR SELECT USING (
+    EXISTS (
+      SELECT 1 FROM profiles 
+      WHERE id = auth.uid() AND role = 'admin'
+    )
+  );
+
+CREATE POLICY "已激活用户可以创建申请" ON payment_requests
+  FOR INSERT WITH CHECK (
+    applicant_id = auth.uid() AND
+    EXISTS (
+      SELECT 1 FROM profiles 
+      WHERE id = auth.uid() AND status = 1
+    )
+  );
+
+CREATE POLICY "用户可以更新自己的待处理申请" ON payment_requests
+  FOR UPDATE USING (
+    applicant_id = auth.uid() AND status = 'pending'
+  );
+
+CREATE POLICY "管理员可以更新所有申请" ON payment_requests
+  FOR ALL USING (
+    EXISTS (
+      SELECT 1 FROM profiles 
+      WHERE id = auth.uid() AND role = 'admin'
+    )
+  );
+
+-- 创建触发器：自动创建用户 profile
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO public.profiles (id, name, openid)
+  VALUES (
+    NEW.id,
+    COALESCE(NEW.raw_user_meta_data->>'name', '新用户'),
+    NEW.raw_user_meta_data->>'openid'
+  );
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
+-- 创建触发器：更新 updated_at
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = NOW();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER update_profiles_updated_at BEFORE UPDATE ON profiles
+  FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+CREATE TRIGGER update_payment_requests_updated_at BEFORE UPDATE ON payment_requests
+  FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+-- 创建索引优化查询
+CREATE INDEX idx_profiles_status ON profiles(status);
+CREATE INDEX idx_profiles_role ON profiles(role);
+CREATE INDEX idx_payment_requests_applicant ON payment_requests(applicant_id);
+CREATE INDEX idx_payment_requests_status ON payment_requests(status);
+CREATE INDEX idx_payment_requests_order ON payment_requests(order_id);
+CREATE INDEX idx_orders_order_id ON orders(order_id);
+CREATE INDEX idx_suppliers_name ON suppliers(name);

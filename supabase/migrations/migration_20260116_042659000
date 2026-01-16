@@ -1,0 +1,45 @@
+-- 删除有问题的 RLS 策略
+DROP POLICY IF EXISTS "用户可以查看自己的信息" ON profiles;
+DROP POLICY IF EXISTS "管理员可以查看所有用户" ON profiles;
+DROP POLICY IF EXISTS "用户可以更新自己的信息" ON profiles;
+DROP POLICY IF EXISTS "管理员可以更新所有用户" ON profiles;
+
+-- 重新创建简单且正确的 RLS 策略
+-- 策略 1：用户可以查看自己的 profile（不查询其他表）
+CREATE POLICY "用户可以查看自己的profile"
+ON profiles FOR SELECT
+TO authenticated
+USING (id = auth.uid());
+
+-- 策略 2：管理员可以查看所有 profile
+CREATE POLICY "管理员可以查看所有profile"
+ON profiles FOR SELECT
+TO authenticated
+USING (
+  -- 直接检查当前用户的 role，不引用 profiles 表避免循环
+  (SELECT role FROM profiles WHERE id = auth.uid()) = 'admin'
+);
+
+-- 策略 3：用户可以更新自己的 profile
+CREATE POLICY "用户可以更新自己的profile"
+ON profiles FOR UPDATE
+TO authenticated
+USING (id = auth.uid())
+WITH CHECK (id = auth.uid());
+
+-- 策略 4：管理员可以更新所有 profile
+CREATE POLICY "管理员可以更新所有profile"
+ON profiles FOR UPDATE
+TO authenticated
+USING (
+  (SELECT role FROM profiles WHERE id = auth.uid()) = 'admin'
+)
+WITH CHECK (
+  (SELECT role FROM profiles WHERE id = auth.uid()) = 'admin'
+);
+
+-- 策略 5：系统可以插入新 profile（注册时）
+CREATE POLICY "系统可以插入profile"
+ON profiles FOR INSERT
+TO authenticated
+WITH CHECK (id = auth.uid());
